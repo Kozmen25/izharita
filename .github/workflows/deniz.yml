@@ -50,7 +50,10 @@ jobs:
 
       - name: OSM deniz işaretleri (fener, şamandıra, liman, marina)
         run: |
-          curl -sfL --retry 3 -o turkiye.osm.pbf https://download.geofabrik.de/europe/turkey-latest.osm.pbf
+          touch isaret.geojsons
+          if ! curl -sfL --retry 6 --retry-all-errors --retry-delay 15 -o turkiye.osm.pbf https://download.geofabrik.de/europe/turkey-latest.osm.pbf; then
+            echo "::warning::OSM indirilemedi, deniz işaretleri bu sürümde yok"; exit 0
+          fi
           osmium tags-filter -o deniz.osm.pbf turkiye.osm.pbf \
             n/seamark:type nw/leisure=marina nw/harbour n/man_made=lighthouse
           osmium export deniz.osm.pbf -f geojsonseq -o isaret_ham.geojsons --geometry-types=point,polygon
