@@ -1,5 +1,5 @@
 name: Yükseklik verisi (Copernicus DEM → Terrarium PMTiles)
-# Rota ve iz yükseklik profili için bölge başına yükseklik karoları (z6–z11, ~76 m).
+# Rota ve iz yükseklik profili için bölge başına yükseklik karoları (z6–z10, ~150 m, 1 m adım).
 # Kodlama: Terrarium (yükseklik = R*256 + G + B/256 - 32768).
 on:
   workflow_dispatch:
@@ -46,7 +46,7 @@ jobs:
         run: |
           IFS=, read W S E N <<< "$BBOX"
           gdalbuildvrt -q dem.vrt dem/*.tif
-          gdalwarp -q -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N -tr 76.437 76.437 -r bilinear \
+          gdalwarp -q -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N -tr 152.874 152.874 -r bilinear \
             -dstnodata 0 -co TILED=YES -co COMPRESS=DEFLATE -multi -wo NUM_THREADS=ALL_CPUS dem.vrt d3857.tif
           python3 - <<'PY'
           from osgeo import gdal
@@ -61,13 +61,13 @@ jobs:
               a = b.ReadAsArray(0, y, src.RasterXSize, h).astype('float64')
               a[(a < -500) | (a > 9000)] = 0
               v = a + 32768.0
-              r = np.floor(v / 256); g = np.floor(v) % 256; bb = np.floor((v - np.floor(v)) * 256)
+              v = np.round(v); r = np.floor(v / 256); g = v % 256; bb = np.zeros_like(v)
               for i, c in enumerate((r, g, bb), 1):
                   out.GetRasterBand(i).WriteArray(c.astype('uint8'), 0, y)
           out = None
           PY
           gdal_translate -q -of MBTILES -co TILE_FORMAT=PNG -co ZOOM_LEVEL_STRATEGY=UPPER -co NAME="AllWorld DEM" rgb.tif dem.mbtiles
-          gdaladdo -q -r nearest dem.mbtiles 2 4 8 16 32
+          gdaladdo -q -r nearest dem.mbtiles 2 4 8 16
           ./pmtiles convert dem.mbtiles dem-${{ matrix.bolge }}.pmtiles
           ls -lh dem-${{ matrix.bolge }}.pmtiles
       - uses: actions/upload-artifact@v4
@@ -86,4 +86,4 @@ jobs:
           TAG="dem-$(cat harita/dem-surum.txt | tr -d '[:space:]')"
           gh release delete "$TAG" -y --cleanup-tag || true
           gh release create "$TAG" cikti/* --title "AllWorld yükseklik verisi $TAG" \
-            --notes "Copernicus DEM GLO-90 © DLR e.V. 2010-2014 ve © Airbus Defence and Space GmbH 2014-2018, AB ve ESA Copernicus programı. Terrarium kodlamalı PNG karolar (z6–z11)."
+            --notes "Copernicus DEM GLO-90 © DLR e.V. 2010-2014 ve © Airbus Defence and Space GmbH 2014-2018, AB ve ESA Copernicus programı. Terrarium kodlamalı PNG karolar (z6–z10, 1 m adım)."
