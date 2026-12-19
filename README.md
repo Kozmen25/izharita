@@ -1,6 +1,6 @@
-# İzHarita Pro
+# AllWorld
 
-Bu depo İzHarita Pro uygulamasının herkese açık sayfalarını ve çevrimdışı haritalarını barındırır.
+Bu depo AllWorld uygulamasının herkese açık sayfalarını ve çevrimdışı haritalarını barındırır.
 
 - Gizlilik politikası: https://kozmen25.github.io/izharita/privacy-policy.html
 - Destek: https://kozmen25.github.io/izharita/support.html
