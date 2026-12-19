@@ -1,0 +1,8 @@
+# ad minLon,minLat,maxLon,maxLat
+marmara 25.6,39.4,31.2,42.2
+ege 25.9,36.5,30.6,39.9
+akdeniz 28.5,35.8,36.9,38.5
+ic-anadolu 30.4,36.9,36.4,41.1
+karadeniz 31.0,40.0,42.7,42.2
+dogu-anadolu 36.0,37.4,44.9,41.6
+guneydogu 36.3,36.6,43.6,38.8
