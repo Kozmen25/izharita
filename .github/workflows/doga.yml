@@ -1,0 +1,188 @@
+name: Doğa bölgeleri (Alpler + Balkanlar) — harita, topo, arazi, uydu
+# Her bölge için: OSM vektör harita (Protomaps), Copernicus DEM eş yükselti + gölgeli kabartma,
+# Copernicus Sentinel-2 uydu mozaiği. Hepsi ücretsiz/açık veri.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'harita/doga-surum.txt'
+      - 'harita/doga-bolgeler.txt'
+      - '.github/workflows/doga.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: doga
+  cancel-in-progress: false
+
+jobs:
+  bolge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        bolge: [isvicre, avusturya, slovenya, karadag, bosna-hersek, arnavutluk, kuzey-makedonya, bulgaristan]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Hazırlık
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gdal-bin python3-requests build-essential libsqlite3-dev zlib1g-dev
+          read AD GF BBOX <<< "$(grep "^${{ matrix.bolge }} " harita/doga-bolgeler.txt)"
+          echo "GF=$GF" >> $GITHUB_ENV; echo "BBOX=$BBOX" >> $GITHUB_ENV
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
+          tar xzf pmtiles.tgz pmtiles
+          mkdir -p cikti; df -h /
+
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '21' }
+
+      - name: Vektör harita (OSM → PMTiles)
+        run: |
+          git clone -q --depth 1 https://github.com/protomaps/basemaps.git pm
+          cd pm/tiles
+          for i in 1 2 3 4 5; do
+            mvn -B -q clean package -DskipTests -Dspotless.check.skip=true -Dspotless.apply.skip=true && break
+            sleep $((i*30))
+          done
+          java -Xmx12g -jar target/*-with-deps.jar --download --force --area=$GF --output=b.pmtiles
+          mv b.pmtiles "$GITHUB_WORKSPACE/cikti/${{ matrix.bolge }}.pmtiles"
+          cd "$GITHUB_WORKSPACE"; rm -rf pm/tiles/data; ls -lh cikti
+
+      - name: Copernicus DEM (90 m)
+        run: |
+          mkdir -p dem
+          IFS=, read W S E N <<< "$BBOX"
+          for lat in $(seq ${S%.*} ${N%.*}); do
+            for lon in $(seq ${W%.*} ${E%.*}); do
+              n=$(printf "N%02d_00_E%03d_00" $lat $lon)
+              name="Copernicus_DSM_COG_30_${n}_DEM"
+              curl -sfL --retry 3 -o "dem/${name}.tif" "https://copernicus-dem-90m.s3.amazonaws.com/${name}/${name}.tif" || rm -f "dem/${name}.tif"
+            done
+          done
+          ls dem | wc -l
+          gdalbuildvrt -q dem.vrt dem/*.tif
+
+      - name: Eş yükselti eğrileri (topo)
+        continue-on-error: true
+        run: |
+          git clone -q --depth 1 https://github.com/felt/tippecanoe.git tc
+          (cd tc && make -j4 >/dev/null && sudo make install >/dev/null)
+          IFS=, read W S E N <<< "$BBOX"
+          gdal_translate -q -projwin $W $N $E $S dem.vrt kesit.tif
+          gdal_contour -q -a ele -i 20 -snodata -32767 kesit.tif contours.gpkg
+          ogr2ogr -f GeoJSONSeq contours.geojsons contours.gpkg -dialect sqlite \
+            -sql "SELECT geom, CAST(ele AS INTEGER) AS ele, CASE WHEN CAST(ele AS INTEGER) % 100 = 0 THEN 1 ELSE 0 END AS idx FROM contour WHERE CAST(ele AS INTEGER) > 0"
+          tippecanoe -q -o cikti/topo-${{ matrix.bolge }}.pmtiles -l contours -Z10 -z14 \
+            -j '{"*":["any",[">=","$zoom",13],["==","idx",1]]}' \
+            --simplification=4 --drop-densest-as-needed --force \
+            --attribution='Copernicus DEM © DLR e.V. 2010-2014 ve © Airbus Defence and Space GmbH 2014-2018, Avrupa Birliği ve ESA COPERNICUS programı' \
+            contours.geojsons
+          rm -f contours.* kesit.tif; ls -lh cikti
+
+      - name: Gölgeli kabartma (arazi)
+        continue-on-error: true
+        run: |
+          IFS=, read W S E N <<< "$BBOX"
+          gdalwarp -q -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N -tr 76.437 76.437 -r bilinear -dstnodata -32767 \
+            -co TILED=YES -co COMPRESS=DEFLATE -multi -wo NUM_THREADS=ALL_CPUS dem.vrt dem3857.tif
+          gdaldem hillshade -q -multidirectional -z 2 -compute_edges -co TILED=YES -co COMPRESS=DEFLATE dem3857.tif hs.tif
+          gdal_translate -q -of MBTILES -co TILE_FORMAT=JPEG -co QUALITY=78 -co ZOOM_LEVEL_STRATEGY=UPPER \
+            -co NAME="AllWorld Arazi" -b 1 -b 1 -b 1 hs.tif arazi.mbtiles
+          gdaladdo -q -r average arazi.mbtiles 2 4 8 16 32 64
+          ./pmtiles convert arazi.mbtiles cikti/arazi-${{ matrix.bolge }}.pmtiles
+          rm -f dem3857.tif hs.tif arazi.mbtiles; ls -lh cikti
+
+      - name: Uydu sahneleri (Earth Search STAC)
+        continue-on-error: true
+        id: sahne
+        run: |
+          python3 - "$BBOX" <<'PY'
+          import sys, time, requests
+          def post(url, body):
+              for i in range(8):
+                  try:
+                      r = requests.post(url, json=body, timeout=180)
+                      if r.status_code < 500: r.raise_for_status(); return r.json()
+                  except requests.exceptions.ConnectionError: pass
+                  time.sleep(10 * (i + 1))
+              raise SystemExit("STAC araması yanıt vermedi")
+          bbox = [float(x) for x in sys.argv[1].split(',')]
+          best = {}
+          for dt in ["2025-06-01T00:00:00Z/2025-09-30T23:59:59Z", "2024-06-01T00:00:00Z/2024-09-30T23:59:59Z"]:
+              body = {"collections": ["sentinel-2-l2a"], "bbox": bbox, "datetime": dt, "limit": 100,
+                      "query": {"eo:cloud_cover": {"lt": 8}}}
+              url = "https://earth-search.aws.element84.com/v1/search"
+              while url:
+                  j = post(url, body)
+                  for f in j["features"]:
+                      tile = f["properties"].get("grid:code") or f["id"].split("_")[1]
+                      score = f["properties"].get("eo:cloud_cover", 100) + f["properties"].get("s2:nodata_pixel_percentage", 0) * 0.5
+                      href = f["assets"].get("visual", {}).get("href")
+                      if href and (tile not in best or score < best[tile][0]): best[tile] = (score, href)
+                  nxt = [l for l in j.get("links", []) if l.get("rel") == "next"]
+                  if nxt and nxt[0].get("body"): body = nxt[0]["body"]; url = nxt[0]["href"]
+                  else: url = None
+          with open("sahneler.txt", "w") as fo:
+              for s, h in sorted(best.values(), key=lambda x: -x[0]):
+                  fo.write("/vsicurl/" + h.replace("s3://sentinel-cogs/", "https://sentinel-cogs.s3.us-west-2.amazonaws.com/") + "\n")
+          print(len(best), "MGRS karesi")
+          PY
+
+      - name: Uydu mozaiği ve karolar (z6–z13)
+        if: steps.sahne.outcome == 'success'
+        continue-on-error: true
+        env:
+          GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+          GDAL_HTTP_MAX_RETRY: '5'
+          GDAL_HTTP_RETRY_DELAY: '3'
+          CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif
+          GDAL_CACHEMAX: '2048'
+        run: |
+          IFS=, read W S E N <<< "$BBOX"
+          gdalwarp -q --optfile sahneler.txt -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N \
+            -tr 19.109257 19.109257 -r bilinear -srcnodata 0 -dstalpha \
+            -multi -wo NUM_THREADS=ALL_CPUS -wm 2048 \
+            -co TILED=YES -co COMPRESS=DEFLATE -co BIGTIFF=YES mozaik.tif
+          gdal_translate -q -of MBTILES -co TILE_FORMAT=JPEG -co QUALITY=80 -co ZOOM_LEVEL_STRATEGY=UPPER \
+            -co NAME="AllWorld Uydu ${{ matrix.bolge }}" -b 1 -b 2 -b 3 mozaik.tif uydu.mbtiles
+          rm -f mozaik.tif
+          gdaladdo -q -r average uydu.mbtiles 2 4 8 16 32 64 128
+          ./pmtiles convert uydu.mbtiles cikti/uydu-${{ matrix.bolge }}.pmtiles
+          ls -lh cikti
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doga-${{ matrix.bolge }}
+          path: cikti/*.pmtiles
+          retention-days: 3
+          compression-level: 0
+
+  yayin:
+    needs: bolge
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { path: cikti, merge-multiple: true }
+      - name: Yayın (release) olarak yükle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh cikti
+          python3 -c "import json,os;json.dump({'surum':open('harita/doga-surum.txt').read().strip(),'dosyalar':{f:os.path.getsize('cikti/'+f) for f in sorted(os.listdir('cikti'))}},open('cikti/doga.json','w'),indent=2)"
+          TAG="doga-$(cat harita/doga-surum.txt | tr -d '[:space:]')"
+          gh release delete "$TAG" -y --cleanup-tag || true
+          gh release create "$TAG" cikti/* \
+            --title "AllWorld doğa bölgeleri $TAG (Alpler + Balkanlar)" \
+            --notes "Harita verisi © OpenStreetMap katkıcıları (ODbL), üretim: Protomaps Basemaps. Yükselti/kabartma: Copernicus DEM GLO-90. Uydu: Contains modified Copernicus Sentinel data 2024-2025."
