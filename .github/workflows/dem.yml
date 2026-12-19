@@ -1,0 +1,89 @@
+name: Yükseklik verisi (Copernicus DEM → Terrarium PMTiles)
+# Rota ve iz yükseklik profili için bölge başına yükseklik karoları (z6–z11, ~76 m).
+# Kodlama: Terrarium (yükseklik = R*256 + G + B/256 - 32768).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['harita/dem-surum.txt', '.github/workflows/dem.yml']
+permissions:
+  contents: write
+concurrency: { group: dem, cancel-in-progress: false }
+jobs:
+  bolge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        bolge: [marmara, ege, akdeniz, ic-anadolu, karadeniz, dogu-anadolu, guneydogu,
+                isvicre, avusturya, slovenya, karadag, bosna-hersek, arnavutluk, kuzey-makedonya, bulgaristan]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Araçlar
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdal-bin python3-gdal python3-numpy
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
+          tar xzf pmtiles.tgz pmtiles
+          BBOX=$(grep -h "^${{ matrix.bolge }} " harita/bolgeler.txt harita/doga-bolgeler.txt | awk '{print $NF}')
+          echo "BBOX=$BBOX" >> $GITHUB_ENV; echo "$BBOX"
+      - name: DEM indir
+        run: |
+          mkdir -p dem
+          IFS=, read W S E N <<< "$BBOX"
+          for lat in $(seq ${S%.*} ${N%.*}); do
+            for lon in $(seq ${W%.*} ${E%.*}); do
+              n=$(printf "N%02d_00_E%03d_00" $lat $lon)
+              name="Copernicus_DSM_COG_30_${n}_DEM"
+              curl -sfL --retry 3 -o "dem/${name}.tif" "https://copernicus-dem-90m.s3.amazonaws.com/${name}/${name}.tif" || rm -f "dem/${name}.tif"
+            done
+          done
+          ls dem | wc -l
+      - name: Terrarium karoları
+        run: |
+          IFS=, read W S E N <<< "$BBOX"
+          gdalbuildvrt -q dem.vrt dem/*.tif
+          gdalwarp -q -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N -tr 76.437 76.437 -r bilinear \
+            -dstnodata 0 -co TILED=YES -co COMPRESS=DEFLATE -multi -wo NUM_THREADS=ALL_CPUS dem.vrt d3857.tif
+          python3 - <<'PY'
+          from osgeo import gdal
+          import numpy as np
+          src = gdal.Open('d3857.tif'); b = src.GetRasterBand(1)
+          drv = gdal.GetDriverByName('GTiff')
+          out = drv.Create('rgb.tif', src.RasterXSize, src.RasterYSize, 3, gdal.GDT_Byte, ['TILED=YES', 'COMPRESS=DEFLATE'])
+          out.SetGeoTransform(src.GetGeoTransform()); out.SetProjection(src.GetProjection())
+          bs = 2048
+          for y in range(0, src.RasterYSize, bs):
+              h = min(bs, src.RasterYSize - y)
+              a = b.ReadAsArray(0, y, src.RasterXSize, h).astype('float64')
+              a[(a < -500) | (a > 9000)] = 0
+              v = a + 32768.0
+              r = np.floor(v / 256); g = np.floor(v) % 256; bb = np.floor((v - np.floor(v)) * 256)
+              for i, c in enumerate((r, g, bb), 1):
+                  out.GetRasterBand(i).WriteArray(c.astype('uint8'), 0, y)
+          out = None
+          PY
+          gdal_translate -q -of MBTILES -co TILE_FORMAT=PNG -co ZOOM_LEVEL_STRATEGY=UPPER -co NAME="AllWorld DEM" rgb.tif dem.mbtiles
+          gdaladdo -q -r nearest dem.mbtiles 2 4 8 16 32
+          ./pmtiles convert dem.mbtiles dem-${{ matrix.bolge }}.pmtiles
+          ls -lh dem-${{ matrix.bolge }}.pmtiles
+      - uses: actions/upload-artifact@v4
+        with: { name: "dem-${{ matrix.bolge }}", path: "dem-${{ matrix.bolge }}.pmtiles", retention-days: 3, compression-level: 0 }
+  yayin:
+    needs: bolge
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with: { path: cikti, merge-multiple: true }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          ls -lh cikti
+          TAG="dem-$(cat harita/dem-surum.txt | tr -d '[:space:]')"
+          gh release delete "$TAG" -y --cleanup-tag || true
+          gh release create "$TAG" cikti/* --title "AllWorld yükseklik verisi $TAG" \
+            --notes "Copernicus DEM GLO-90 © DLR e.V. 2010-2014 ve © Airbus Defence and Space GmbH 2014-2018, AB ve ESA Copernicus programı. Terrarium kodlamalı PNG karolar (z6–z11)."
