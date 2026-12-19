@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 7
+      max-parallel: 3
       matrix:
         bolge: [marmara, ege, akdeniz, ic-anadolu, karadeniz, dogu-anadolu, guneydogu]
     steps:
@@ -40,15 +40,23 @@ jobs:
           BBOX=$(grep "^${{ matrix.bolge }} " harita/bolgeler.txt | awk '{print $2}')
           echo "BBOX=$BBOX" >> $GITHUB_ENV
           python3 - "$BBOX" <<'PY'
-          import sys, json, requests
+          import sys, json, time, requests
+          def post(url, body):
+              for i in range(8):
+                  try:
+                      r = requests.post(url, json=body, timeout=180)
+                      if r.status_code < 500: r.raise_for_status(); return r.json()
+                  except requests.exceptions.ConnectionError: pass
+                  time.sleep(10 * (i + 1))
+              raise SystemExit("STAC araması yanıt vermedi")
           bbox = [float(x) for x in sys.argv[1].split(',')]
           best = {}
           for dt in ["2025-06-01T00:00:00Z/2025-09-30T23:59:59Z", "2024-06-01T00:00:00Z/2024-09-30T23:59:59Z"]:
-              body = {"collections": ["sentinel-2-l2a"], "bbox": bbox, "datetime": dt, "limit": 500,
+              body = {"collections": ["sentinel-2-l2a"], "bbox": bbox, "datetime": dt, "limit": 100,
                       "query": {"eo:cloud_cover": {"lt": 8}}}
               url = "https://earth-search.aws.element84.com/v1/search"
               while url:
-                  r = requests.post(url, json=body, timeout=120); r.raise_for_status(); j = r.json()
+                  j = post(url, body)
                   for f in j["features"]:
                       tile = f["properties"].get("grid:code") or f["id"].split("_")[1]
                       cc = f["properties"].get("eo:cloud_cover", 100)
