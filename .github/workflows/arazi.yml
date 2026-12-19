@@ -1,0 +1,88 @@
+name: Arazi gölgeli kabartma üret (Copernicus DEM → PMTiles)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'harita/arazi-surum.txt'
+      - '.github/workflows/arazi.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: arazi
+  cancel-in-progress: false
+
+jobs:
+  arazi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Araçları kur (GDAL)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gdal-bin
+          gdalinfo --version
+
+      - name: Copernicus DEM (90 m) indir — Türkiye
+        run: |
+          mkdir -p dem
+          for lat in $(seq 35 42); do
+            for lon in $(seq 25 44); do
+              n=$(printf "N%02d_00_E%03d_00" $lat $lon)
+              name="Copernicus_DSM_COG_30_${n}_DEM"
+              url="https://copernicus-dem-90m.s3.amazonaws.com/${name}/${name}.tif"
+              curl -sfL --retry 3 -o "dem/${name}.tif" "$url" || rm -f "dem/${name}.tif"
+            done
+          done
+          ls dem | wc -l
+
+      - name: Gölgeli kabartma (hillshade) çıkar
+        run: |
+          gdalbuildvrt -q dem.vrt dem/*.tif
+          # Web Mercator'a çevir (z11 çözünürlüğü ~76 m), deniz/boşluk 0
+          gdalwarp -q -t_srs EPSG:3857 -tr 76.437 76.437 -r bilinear -dstnodata -32767 \
+            -co TILED=YES -co COMPRESS=DEFLATE -multi -wo NUM_THREADS=ALL_CPUS dem.vrt dem3857.tif
+          gdaldem hillshade -q -multidirectional -z 2 -compute_edges -co TILED=YES -co COMPRESS=DEFLATE dem3857.tif hs.tif
+          gdalinfo -stats hs.tif | grep -i "minimum\|mean" | head -3
+
+      - name: Karolara dönüştür (z5–z11, JPEG)
+        run: |
+          gdal_translate -q -of MBTILES -co TILE_FORMAT=JPEG -co QUALITY=78 -co ZOOM_LEVEL_STRATEGY=UPPER \
+            -co NAME="AllWorld Arazi" -b 1 -b 1 -b 1 hs.tif arazi.mbtiles
+          gdaladdo -q -r average arazi.mbtiles 2 4 8 16 32 64
+          ls -lh arazi.mbtiles
+
+      - name: go-pmtiles kur, dönüştür ve bölgelere böl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
+          tar xzf pmtiles.tgz pmtiles
+          mkdir -p cikti
+          ./pmtiles convert arazi.mbtiles cikti/arazi-turkiye.pmtiles
+          ./pmtiles show cikti/arazi-turkiye.pmtiles | head -20
+          grep -v '^#' harita/bolgeler.txt | while read ad bbox; do
+            [ -z "$ad" ] && continue
+            ./pmtiles extract cikti/arazi-turkiye.pmtiles "cikti/arazi-$ad.pmtiles" --bbox="$bbox"
+          done
+          python3 - <<'PY'
+          import json, os
+          d = {f: os.path.getsize(os.path.join('cikti', f)) for f in sorted(os.listdir('cikti'))}
+          json.dump({"surum": open('harita/arazi-surum.txt').read().strip(), "dosyalar": d}, open('cikti/arazi.json', 'w'), indent=2)
+          print(open('cikti/arazi.json').read())
+          PY
+
+      - name: Yayın (release) olarak yükle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="arazi-$(cat harita/arazi-surum.txt | tr -d '[:space:]')"
+          gh release delete "$TAG" -y --cleanup-tag || true
+          gh release create "$TAG" cikti/* \
+            --title "AllWorld arazi kabartması $TAG" \
+            --notes "Copernicus DEM GLO-90 verisinden üretilmiş gölgeli kabartma (PMTiles, JPEG). © DLR e.V. 2010-2014 ve © Airbus Defence and Space GmbH 2014-2018, Avrupa Birliği ve ESA Copernicus programı kapsamında sağlanmıştır."
