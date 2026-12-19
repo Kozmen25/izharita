@@ -21,14 +21,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Disk alanı aç
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -37,7 +37,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/protomaps/basemaps.git pm
           cd pm/tiles
-          mvn -q -B clean package -DskipTests
+          for i in 1 2 3 4 5; do
+            if mvn -B -q clean package -DskipTests -Dspotless.check.skip=true -Dspotless.apply.skip=true; then break; fi
+            echo "Maven deneme $i başarısız, bekleniyor..."; sleep $((i*30))
+          done
           ls target/*-with-deps.jar
 
       - name: Türkiye vektör haritası üret
@@ -46,6 +49,14 @@ jobs:
           java -Xmx12g -jar target/*-with-deps.jar --download --force --area=turkey --output=turkiye.pmtiles
           ls -lh turkiye.pmtiles
           mv turkiye.pmtiles "$GITHUB_WORKSPACE/turkiye.pmtiles"
+
+      - name: Dünya genel haritası üret (Z0–Z6)
+        continue-on-error: true
+        working-directory: pm/tiles
+        run: |
+          java -Xmx12g -jar target/*-with-deps.jar --download --area=monaco --bounds=world --maxzoom=6 --output=dunya.pmtiles
+          ls -lh dunya.pmtiles
+          mv dunya.pmtiles "$GITHUB_WORKSPACE/dunya.pmtiles"
 
       - name: go-pmtiles kur
         env:
@@ -59,6 +70,7 @@ jobs:
         run: |
           mkdir -p cikti
           mv turkiye.pmtiles cikti/turkiye.pmtiles
+          [ -f dunya.pmtiles ] && mv dunya.pmtiles cikti/dunya.pmtiles || echo "Dünya haritası yok"
           grep -v '^#' harita/bolgeler.txt | while read ad bbox; do
             [ -z "$ad" ] && continue
             ./pmtiles extract cikti/turkiye.pmtiles "cikti/$ad.pmtiles" --bbox="$bbox"
