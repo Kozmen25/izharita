@@ -77,7 +77,7 @@ jobs:
           PY
           head -3 sahneler.txt
 
-      - name: Mozaik (Web Mercator, ~15 m)
+      - name: Mozaik (Web Mercator, ~10 m, Sentinel-2 doğal çözünürlüğü)
         env:
           GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
           GDAL_HTTP_MAX_RETRY: '5'
@@ -87,28 +87,38 @@ jobs:
         run: |
           IFS=, read W S E N <<< "$BBOX"
           gdalwarp -q --optfile sahneler.txt -t_srs EPSG:3857 -te_srs EPSG:4326 -te $W $S $E $N \
-            -tr 19.109257 19.109257 -r bilinear -srcnodata 0 -dstalpha \
+            -tr 9.554628 9.554628 -r bilinear -srcnodata 0 -dstalpha \
             -multi -wo NUM_THREADS=ALL_CPUS -wm 2048 \
             -co TILED=YES -co COMPRESS=DEFLATE -co BIGTIFF=YES mozaik.tif
           ls -lh mozaik.tif; df -h /
 
-      - name: Karolara dönüştür (z6–z13, JPEG)
+      - name: Karolara dönüştür (z6–z14, JPEG) ve 4 parçaya böl
         run: |
-          gdal_translate -q -of MBTILES -co TILE_FORMAT=JPEG -co QUALITY=80 -co ZOOM_LEVEL_STRATEGY=UPPER \
+          gdal_translate -q -of MBTILES -co TILE_FORMAT=JPEG -co QUALITY=72 -co ZOOM_LEVEL_STRATEGY=UPPER \
             -co NAME="AllWorld Uydu ${{ matrix.bolge }}" -b 1 -b 2 -b 3 mozaik.tif uydu.mbtiles
           rm -f mozaik.tif
-          gdaladdo -q -r average uydu.mbtiles 2 4 8 16 32 64 128
+          gdaladdo -q -r average uydu.mbtiles 2 4 8 16 32 64 128 256
           gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
           tar xzf pmtiles.tgz pmtiles
-          ./pmtiles convert uydu.mbtiles uydu-${{ matrix.bolge }}.pmtiles
-          ls -lh uydu-${{ matrix.bolge }}.pmtiles
+          ./pmtiles convert uydu.mbtiles tam.pmtiles
+          rm -f uydu.mbtiles; ls -lh tam.pmtiles
+          # GitHub yayın dosyası sınırı 2 GB: bölgeyi boylama göre 4 eşit parçaya böl
+          IFS=, read W S E N <<< "$BBOX"
+          for i in 0 1 2 3; do
+            a=$(python3 -c "print($W+($E-$W)*$i/4)"); b=$(python3 -c "print($W+($E-$W)*($i+1)/4)")
+            ./pmtiles extract tam.pmtiles uydu-${{ matrix.bolge }}-$i.pmtiles --bbox=$a,$S,$b,$N
+          done
+          rm -f tam.pmtiles; ls -lh uydu-${{ matrix.bolge }}-*.pmtiles
+          for f in uydu-${{ matrix.bolge }}-*.pmtiles; do
+            [ $(stat -c%s "$f") -lt 2100000000 ] || { echo "::error::$f 2 GB sınırını aşıyor"; exit 1; }
+          done
         env:
           GH_TOKEN: ${{ github.token }}
 
       - uses: actions/upload-artifact@v4
         with:
           name: uydu-${{ matrix.bolge }}
-          path: uydu-${{ matrix.bolge }}.pmtiles
+          path: uydu-${{ matrix.bolge }}-*.pmtiles
           retention-days: 3
           compression-level: 0
 
@@ -130,4 +140,4 @@ jobs:
           gh release delete "$TAG" -y --cleanup-tag || true
           gh release create "$TAG" cikti/* \
             --title "AllWorld uydu katmanı $TAG" \
-            --notes "Contains modified Copernicus Sentinel data 2024-2025 (Sentinel-2 L2A, 10 m, Earth Search / AWS Open Data). Bölge başına bulutsuz yaz sahnelerinden mozaik."
+            --notes "Contains modified Copernicus Sentinel data 2024-2025 (Sentinel-2 L2A, 10 m doğal çözünürlük, z14, Earth Search / AWS Open Data). Her bölge 4 parça (boylama göre eşit)."
